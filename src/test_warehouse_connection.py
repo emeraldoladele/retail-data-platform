@@ -1,14 +1,14 @@
 
 import os
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, text, URL
 
 # Load environment variables
 load_dotenv()
 
 # Read warehouse connection details
 host = os.getenv("WAREHOUSE_DB_HOST", "localhost")
-port = os.getenv("WAREHOUSE_DB_PORT", "5432")
+port = int(os.getenv("WAREHOUSE_DB_PORT", "5432"))
 database = os.getenv("WAREHOUSE_DB_NAME", "retail_dw")
 username = os.getenv("WAREHOUSE_DB_USER")
 password = os.getenv("WAREHOUSE_DB_PASSWORD")
@@ -17,10 +17,14 @@ password = os.getenv("WAREHOUSE_DB_PASSWORD")
 if not username or not password:
     raise ValueError("Warehouse username or password is missing.")
 
-# Create database connection
-connection_url = (
-    f"postgresql+psycopg2://{username}:{password}"
-    f"@{host}:{port}/{database}"
+# Create a safe database connection URL
+connection_url = URL.create(
+    drivername="postgresql+psycopg2",
+    username=username,
+    password=password,
+    host=host,
+    port=port,
+    database=database
 )
 
 engine = create_engine(connection_url)
