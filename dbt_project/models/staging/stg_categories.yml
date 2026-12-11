@@ -1,0 +1,16 @@
+version: 2
+
+models:
+  - name: stg_categories
+    description: "Staging view of product categories."
+
+    columns:
+      - name: category_id
+        data_tests:
+          - unique
+          - not_null
+
+      - name: category_name
+        data_tests:
+          - unique
+          - not_null

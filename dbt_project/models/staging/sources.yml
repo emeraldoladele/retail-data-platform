@@ -1,0 +1,16 @@
+
+version: 2
+
+sources:
+  - name: retail
+    schema: staging
+    description: "Raw retail data extracted from the source PostgreSQL database."
+
+    tables:
+      - name: categories
+      - name: customers
+      - name: addresses
+      - name: products
+      - name: orders
+      - name: order_items
+      - name: payments
