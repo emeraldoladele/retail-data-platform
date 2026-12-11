@@ -1,10 +1,14 @@
 
 import os
 import logging
+import time
 import pandas as pd
+from datetime import timedelta
 
+from functools import wraps
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import OperationalError, DBAPIError
 from dotenv import load_dotenv
 
 
@@ -23,7 +27,55 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(levelname)s - %(message)s"
 )
+# --------------------------------------------------
+# RETRY DECORATOR FOR DATABASE OPERATIONS
+# --------------------------------------------------
 
+def retry_database_operation(max_attempts=3, delay=2):
+    """
+    Retry a database operation when a temporary
+    database connection error occurs.
+    """
+
+    def decorator(function):
+
+        @wraps(function)
+        def wrapper(*args, **kwargs):
+
+            for attempt in range(1, max_attempts + 1):
+
+                try:
+                    return function(*args, **kwargs)
+
+                except (OperationalError, DBAPIError) as error:
+                    if (
+                        not isinstance(error, OperationalError)
+                        and not error.connection_invalidated
+                    ):
+                        raise                    
+                    if attempt == max_attempts:
+                        logging.error(
+                            "%s failed after %s attempts.",
+                            function.__name__,
+                            max_attempts
+                        )
+                        raise
+
+                    logging.warning(
+                        "%s failed on attempt %s of %s. "
+                        "Retrying in %s seconds. Error: %s",
+                        function.__name__,
+                        attempt,
+                        max_attempts,
+                        delay,
+                        error
+                    )
+
+                    time.sleep(delay)
+
+        return wrapper
+
+    return decorator
 
 # --------------------------------------------------
 # 3. READ SOURCE DATABASE CREDENTIALS
@@ -125,7 +177,121 @@ SOURCE_TABLES = [
 ]
 
 CHUNK_SIZE = 1000
+LOOKBACK_HOURS = 48
+# Tables that support incremental extraction
+INCREMENTAL_TABLES = [
+    "customers",
+    "addresses",
+    "orders",
+    "order_items",
+    "payments"
+]
 
+# Tables that must be fully refreshed
+FULL_LOAD_ONLY_TABLES = [
+    "categories",
+    "products"
+]
+def get_source_extraction_cutoff():
+    """
+    Capture the source database timestamp to use
+    as a consistent extraction cutoff for the current run.
+    """
+
+    query = text("SELECT CURRENT_TIMESTAMP;")
+
+    with source_engine.connect() as connection:
+        cutoff = connection.execute(query).scalar_one()
+
+    logging.info(
+        "Source extraction cutoff: %s",
+        cutoff
+    )
+
+    return cutoff
+# --------------------------------------------------
+# 10. GET LAST SUCCESSFUL WATERMARK
+# --------------------------------------------------
+
+def get_watermark(table_name):
+    """
+    Retrieve the last successfully processed timestamp
+    for a source table.
+    """
+
+    query = text("""
+        SELECT last_updated_at
+        FROM monitoring.etl_watermarks
+        WHERE table_name = :table_name;
+    """)
+
+    with warehouse_engine.connect() as connection:
+
+        watermark = connection.execute(
+            query,
+            {"table_name": table_name}
+        ).scalar_one_or_none()
+
+    logging.info(
+        "Retrieved watermark for %s: %s",
+        table_name,
+        watermark
+    )
+
+    return watermark
+
+# --------------------------------------------------
+# SAVE OR UPDATE WATERMARK
+# --------------------------------------------------
+
+def save_watermark(
+    table_name,
+    last_updated_at,
+    run_id,
+    connection
+):
+    """
+    Save the latest successfully processed timestamp
+    using an existing database transaction.
+    """
+
+    query = text("""
+        INSERT INTO monitoring.etl_watermarks (
+            table_name,
+            last_updated_at,
+            last_run_id,
+            updated_at
+        )
+        VALUES (
+            :table_name,
+            :last_updated_at,
+            :run_id,
+            CURRENT_TIMESTAMP
+        )
+        ON CONFLICT (table_name)
+        DO UPDATE SET
+            last_updated_at = GREATEST(
+                monitoring.etl_watermarks.last_updated_at,
+                EXCLUDED.last_updated_at
+            ),
+            last_run_id = EXCLUDED.last_run_id,
+            updated_at = CURRENT_TIMESTAMP;
+    """)
+
+    connection.execute(
+        query,
+        {
+            "table_name": table_name,
+            "last_updated_at": last_updated_at,
+            "run_id": run_id
+        }
+    )
+
+    logging.info(
+        "Watermark updated for %s: %s",
+        table_name,
+        last_updated_at
+    )
 
 # --------------------------------------------------
 # 10. START PIPELINE EXECUTION RECORD
@@ -244,6 +410,322 @@ def fail_pipeline_run(run_id, records_processed, error_message):
 # 13. EXTRACT A COMPLETE TABLE
 # --------------------------------------------------
 
+# --------------------------------------------------
+# EXTRACT NEW AND UPDATED RECORDS
+# --------------------------------------------------
+
+def extract_incremental_table(table_name, extraction_cutoff):
+    """
+    Extract incremental records using a 48-hour lookback.
+
+    Future-dated records are retained for loading.
+    """
+
+    watermark = get_watermark(table_name)
+
+    if watermark is None:
+        query = text(f"""
+            SELECT *
+            FROM shop.{table_name}
+            ORDER BY updated_at
+        """)
+
+        params = {}
+
+        logging.info(
+            "No watermark found for %s. Performing initial extraction.",
+            table_name
+        )
+
+    else:
+        extraction_start = (
+            watermark - timedelta(hours=LOOKBACK_HOURS)
+        )
+
+        query = text(f"""
+            SELECT *
+            FROM shop.{table_name}
+            WHERE updated_at >= :extraction_start
+            ORDER BY updated_at
+        """)
+
+        params = {
+            "extraction_start": extraction_start
+        }
+
+        logging.info(
+            "Extracting %s from %s with a %s-hour lookback. "
+            "Source cutoff: %s",
+            table_name,
+            extraction_start,
+            LOOKBACK_HOURS,
+            extraction_cutoff
+        )
+
+    with source_engine.connect() as connection:
+        dataframe = pd.read_sql_query(
+            query,
+            connection,
+            params=params
+        )
+
+    return dataframe
+def extract_incremental_table_chunks(table_name, extraction_cutoff):
+    """
+    Extract incremental records in batches.
+
+    Uses a 48-hour lookback to capture late-arriving records.
+    Future-dated records are retained for loading.
+    """
+
+    watermark = get_watermark(table_name)
+
+    if watermark is None:
+        query = text(f"""
+            SELECT *
+            FROM shop.{table_name}
+            ORDER BY updated_at
+        """)
+
+        params = {}
+
+        logging.info(
+            "No watermark found for %s. Performing initial extraction.",
+            table_name
+        )
+
+    else:
+        extraction_start = (
+            watermark - timedelta(hours=LOOKBACK_HOURS)
+        )
+
+        query = text(f"""
+            SELECT *
+            FROM shop.{table_name}
+            WHERE updated_at >= :extraction_start
+            ORDER BY updated_at
+        """)
+
+        params = {
+            "extraction_start": extraction_start
+        }
+
+        logging.info(
+            "Extracting %s from %s with a %s-hour lookback. "
+            "Source cutoff: %s",
+            table_name,
+            extraction_start,
+            LOOKBACK_HOURS,
+            extraction_cutoff
+        )
+
+    source_connection = source_engine.connect()
+
+    try:
+        chunks = pd.read_sql_query(
+            query,
+            source_connection,
+            params=params,
+            chunksize=CHUNK_SIZE
+        )
+
+        return chunks, source_connection
+
+    except Exception:
+        source_connection.close()
+        raise
+# --------------------------------------------------
+# LOAD INCREMENTAL DATA
+# --------------------------------------------------
+@retry_database_operation(max_attempts=3, delay=2)
+def load_incremental_table(table_name, run_id, extraction_cutoff):
+    """
+    Extract new or updated records, upsert them into staging,
+    and save a watermark that does not exceed the source cutoff.
+
+    Future-dated records are loaded but are not used to advance
+    the watermark.
+    """
+
+    total_loaded = 0
+    latest_timestamp = None
+
+    if table_name == "order_items":
+
+        chunks, source_connection = extract_incremental_table_chunks(
+            table_name,
+            extraction_cutoff
+        )
+
+        try:
+            with warehouse_engine.begin() as connection:
+
+                for batch in chunks:
+
+                    if batch.empty:
+                        continue
+
+                    # Load every record, including future-dated records.
+                    total_loaded += upsert_table(
+                        batch,
+                        table_name,
+                        connection
+                    )
+
+                    # Use only timestamps at or before the source cutoff
+                    # when calculating the next watermark.
+                    eligible_timestamps = batch.loc[
+                        batch["updated_at"] <= extraction_cutoff,
+                        "updated_at"
+                    ]
+
+                    if not eligible_timestamps.empty:
+                        batch_timestamp = eligible_timestamps.max()
+
+                        if (
+                            latest_timestamp is None
+                            or batch_timestamp > latest_timestamp
+                        ):
+                            latest_timestamp = batch_timestamp
+
+                if latest_timestamp is not None:
+                    save_watermark(
+                        table_name,
+                        latest_timestamp,
+                        run_id,
+                        connection
+                    )
+
+        finally:
+            source_connection.close()
+
+    else:
+
+        dataframe = extract_incremental_table(
+            table_name,
+            extraction_cutoff
+        )
+
+        if dataframe.empty:
+            logging.info(
+                "No new or updated records found for %s.",
+                table_name
+            )
+            return 0
+
+        # Load every extracted record.
+        with warehouse_engine.begin() as connection:
+
+            for start in range(0, len(dataframe), CHUNK_SIZE):
+
+                batch = dataframe.iloc[
+                    start:start + CHUNK_SIZE
+                ]
+
+                total_loaded += upsert_table(
+                    batch,
+                    table_name,
+                    connection
+                )
+
+            # Calculate the watermark using only non-future timestamps.
+            eligible_timestamps = dataframe.loc[
+                dataframe["updated_at"] <= extraction_cutoff,
+                "updated_at"
+            ]
+
+            if not eligible_timestamps.empty:
+                latest_timestamp = eligible_timestamps.max()
+
+                save_watermark(
+                    table_name,
+                    latest_timestamp,
+                    run_id,
+                    connection
+                )
+
+    logging.info(
+        "Incremental load completed for %s: %s records.",
+        table_name,
+        total_loaded
+    )
+
+    return total_loaded
+# --------------------------------------------------
+# FULL REFRESH FOR TABLES WITHOUT UPDATED_AT
+# --------------------------------------------------
+@retry_database_operation(max_attempts=3, delay=2)
+def load_full_refresh_table(table_name):
+
+    """
+    Fully refresh a staging table without dropping
+    the existing table or its constraints.
+    """
+
+    dataframe = extract_table(table_name)
+
+    with warehouse_engine.begin() as connection:
+
+        connection.execute(
+            text(f"TRUNCATE TABLE staging.{table_name}")
+        )
+
+        dataframe.to_sql(
+            name=table_name,
+            con=connection,
+            schema="staging",
+            if_exists="append",
+            index=False,
+            chunksize=CHUNK_SIZE
+        )
+
+    logging.info(
+        "Full refresh completed for %s: %s records.",
+        table_name,
+        len(dataframe)
+    )
+
+    return len(dataframe)
+# --------------------------------------------------
+# RUN INCREMENTAL ETL PIPELINE
+# --------------------------------------------------
+
+def run_incremental_load(run_id, extraction_cutoff):
+
+    """
+    Run incremental loading for supported tables
+    and full refresh for tables without updated_at.
+    """
+
+    total_records = 0
+
+    # Process tables that support incremental loading
+    for table_name in INCREMENTAL_TABLES:
+
+        records_loaded = load_incremental_table(
+            table_name,
+            run_id,
+            extraction_cutoff
+        )
+
+        total_records += records_loaded
+
+    # Fully refresh tables without updated_at
+    for table_name in FULL_LOAD_ONLY_TABLES:
+
+        records_loaded = load_full_refresh_table(
+            table_name
+        )
+
+        total_records += records_loaded
+
+    logging.info(
+        "ETL pipeline completed. Total records processed: %s",
+        total_records
+    )
+
+    return total_records
+
 def extract_table(table_name):
     """
     Extract all records from a source table.
@@ -266,6 +748,81 @@ def extract_table(table_name):
 # --------------------------------------------------
 # 14. LOAD A DATAFRAME TRANSACTIONALLY
 # --------------------------------------------------
+
+# --------------------------------------------------
+# LOAD DATA USING UPSERT
+# --------------------------------------------------
+
+PRIMARY_KEYS = {
+    "categories": "category_id",
+    "customers": "customer_id",
+    "addresses": "address_id",
+    "orders": "order_id",
+    "order_items": "order_item_id",
+    "payments": "payment_id"
+}
+
+
+def upsert_table(dataframe, table_name, connection):
+    """
+    Insert new records and update existing records
+    in a staging table using the table's unique identifier.
+    """
+
+    if dataframe.empty:
+        logging.info(
+            "No new or updated records for staging.%s",
+            table_name
+        )
+        return 0
+
+    primary_key = PRIMARY_KEYS[table_name]
+
+    columns = list(dataframe.columns)
+
+    update_columns = [
+        column for column in columns
+        if column != primary_key
+    ]
+
+    column_names = ", ".join(
+        f'"{column}"' for column in columns
+    )
+
+    placeholders = ", ".join(
+        f":{column}" for column in columns
+    )
+
+    update_assignments = ", ".join(
+        f'"{column}" = EXCLUDED."{column}"'
+        for column in update_columns
+    )
+
+    query = text(f"""
+        INSERT INTO staging.{table_name} ({column_names})
+        VALUES ({placeholders})
+        ON CONFLICT ("{primary_key}")
+        DO UPDATE SET {update_assignments};
+    """)
+
+    # Convert Pandas missing values (NaN and NaT) to Python None
+    # so PostgreSQL receives proper NULL values.
+    clean_dataframe = dataframe.astype(object).where(
+        pd.notna(dataframe),
+        None
+    )
+
+    records = clean_dataframe.to_dict(orient="records")
+
+    connection.execute(query, records)
+
+    logging.info(
+        "Upserted %s records into staging.%s",
+        len(dataframe),
+        table_name
+    )
+
+    return len(dataframe)
 
 def load_table(dataframe, table_name):
     """
@@ -436,19 +993,23 @@ try:
     # Create pipeline monitoring record
     run_id = start_pipeline_run()
 
+    extraction_cutoff = get_source_extraction_cutoff()
 
-    # Execute full extraction and loading
-    records_processed = run_full_load()
+
+    # Execute incremental extraction and loading
+    records_processed = run_incremental_load(
+        run_id,
+        extraction_cutoff
+    )
 
     # Mark pipeline execution as successful
     finish_pipeline_run(run_id, records_processed)
 
     logging.info(
-        "FULL EXTRACTION AND LOADING PROCESS COMPLETED. "
+        "INCREMENTAL EXTRACTION AND LOADING PROCESS COMPLETED. "
         "Total records processed: %s",
         records_processed
     )
-
 
 except Exception as error:
 
