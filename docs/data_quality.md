@@ -37,7 +37,7 @@ All inspections were performed using read-only queries against the source databa
 
 ## 2. Missing Values
 
-The inspection identified missing values in five columns across four tables.
+The inspection identified missing values in six columns across four tables.
 
 | Table | Column | Missing Records |
 |---|---|---:|
