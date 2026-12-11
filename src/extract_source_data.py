@@ -128,7 +128,120 @@ CHUNK_SIZE = 1000
 
 
 # --------------------------------------------------
-# 10. EXTRACT A COMPLETE TABLE
+# 10. START PIPELINE EXECUTION RECORD
+# --------------------------------------------------
+
+def start_pipeline_run():
+    """
+    Create a monitoring record when the pipeline starts.
+    Return the generated run_id.
+    """
+
+    query = text("""
+        INSERT INTO monitoring.pipeline_runs (
+            pipeline_name,
+            status,
+            records_processed
+        )
+        VALUES (
+            :pipeline_name,
+            :status,
+            :records_processed
+        )
+        RETURNING run_id;
+    """)
+
+    with warehouse_engine.begin() as connection:
+
+        run_id = connection.execute(
+            query,
+            {
+                "pipeline_name": "online_retail_etl",
+                "status": "Running",
+                "records_processed": 0
+            }
+        ).scalar_one()
+
+    logging.info(
+        "Pipeline execution started. Run ID: %s",
+        run_id
+    )
+
+    return run_id
+
+
+# --------------------------------------------------
+# 11. MARK PIPELINE EXECUTION AS SUCCESSFUL
+# --------------------------------------------------
+
+def finish_pipeline_run(run_id, records_processed):
+    """
+    Update the monitoring record after successful execution.
+    """
+
+    query = text("""
+        UPDATE monitoring.pipeline_runs
+        SET
+            end_time = CURRENT_TIMESTAMP,
+            status = 'Success',
+            records_processed = :records_processed
+        WHERE run_id = :run_id;
+    """)
+
+    with warehouse_engine.begin() as connection:
+
+        connection.execute(
+            query,
+            {
+                "run_id": run_id,
+                "records_processed": records_processed
+            }
+        )
+
+    logging.info(
+        "Pipeline run %s marked as SUCCESS.",
+        run_id
+    )
+
+
+# --------------------------------------------------
+# 12. MARK PIPELINE EXECUTION AS FAILED
+# --------------------------------------------------
+
+def fail_pipeline_run(run_id, records_processed, error_message):
+    """
+    Update the monitoring record after pipeline failure.
+    """
+
+    query = text("""
+        UPDATE monitoring.pipeline_runs
+        SET
+            end_time = CURRENT_TIMESTAMP,
+            status = 'Failed',
+            records_processed = :records_processed,
+            error_message = :error_message
+        WHERE run_id = :run_id;
+    """)
+
+    with warehouse_engine.begin() as connection:
+
+        connection.execute(
+            query,
+            {
+                "run_id": run_id,
+                "records_processed": records_processed,
+                "error_message": str(error_message)[:10000]
+            }
+        )
+
+    logging.info(
+        "Pipeline run %s marked as FAILED.",
+        run_id
+    )
+
+
+# --------------------------------------------------
+# 13. EXTRACT A COMPLETE TABLE
 # --------------------------------------------------
 
 def extract_table(table_name):
@@ -151,23 +264,26 @@ def extract_table(table_name):
 
 
 # --------------------------------------------------
-# 11. LOAD A DATAFRAME INTO THE STAGING SCHEMA
+# 14. LOAD A DATAFRAME TRANSACTIONALLY
 # --------------------------------------------------
 
 def load_table(dataframe, table_name):
     """
-    Load a DataFrame into a warehouse staging table.
+    Load a DataFrame into a staging table.
+    Commit only if the operation succeeds.
     """
 
-    dataframe.to_sql(
-        name=table_name,
-        con=warehouse_engine,
-        schema="staging",
-        if_exists="replace",
-        index=False,
-        chunksize=CHUNK_SIZE,
-        method="multi"
-    )
+    with warehouse_engine.begin() as connection:
+
+        dataframe.to_sql(
+            name=table_name,
+            con=connection,
+            schema="staging",
+            if_exists="replace",
+            index=False,
+            chunksize=CHUNK_SIZE,
+            method="multi"
+        )
 
     logging.info(
         "Loaded %s rows into staging.%s",
@@ -177,13 +293,13 @@ def load_table(dataframe, table_name):
 
 
 # --------------------------------------------------
-# 12. EXTRACT AND LOAD ORDER_ITEMS IN CHUNKS
+# 15. EXTRACT AND LOAD ORDER_ITEMS TRANSACTIONALLY
 # --------------------------------------------------
 
 def extract_and_load_order_items():
     """
-    Extract order_items in batches and load each batch
-    into the warehouse staging schema.
+    Extract order_items in batches and load all batches
+    within a single warehouse transaction.
     """
 
     query = text("SELECT * FROM shop.order_items")
@@ -191,38 +307,40 @@ def extract_and_load_order_items():
     first_chunk = True
     total_rows = 0
 
-    with source_engine.connect() as connection:
+    with source_engine.connect() as source_connection:
 
         chunks = pd.read_sql_query(
             query,
-            connection,
+            source_connection,
             chunksize=CHUNK_SIZE
         )
 
-        for chunk in chunks:
+        with warehouse_engine.begin() as warehouse_connection:
 
-            if first_chunk:
-                load_mode = "replace"
-                first_chunk = False
-            else:
-                load_mode = "append"
+            for chunk in chunks:
 
-            chunk.to_sql(
-                name="order_items",
-                con=warehouse_engine,
-                schema="staging",
-                if_exists=load_mode,
-                index=False,
-                chunksize=CHUNK_SIZE,
-                method="multi"
-            )
+                if first_chunk:
+                    load_mode = "replace"
+                    first_chunk = False
+                else:
+                    load_mode = "append"
 
-            total_rows += len(chunk)
+                chunk.to_sql(
+                    name="order_items",
+                    con=warehouse_connection,
+                    schema="staging",
+                    if_exists=load_mode,
+                    index=False,
+                    chunksize=CHUNK_SIZE,
+                    method="multi"
+                )
 
-            logging.info(
-                "Loaded batch of %s rows into staging.order_items",
-                len(chunk)
-            )
+                total_rows += len(chunk)
+
+                logging.info(
+                    "Loaded batch of %s rows into staging.order_items",
+                    len(chunk)
+                )
 
     if first_chunk:
         raise ValueError(
@@ -234,16 +352,22 @@ def extract_and_load_order_items():
         total_rows
     )
 
+    return total_rows
+
 
 # --------------------------------------------------
-# 13. EXTRACT AND LOAD ALL SOURCE TABLES
+# 16. EXTRACT AND LOAD ALL SOURCE TABLES
 # --------------------------------------------------
 
 def run_full_load():
     """
     Extract all seven source tables and load them
     into the warehouse staging schema.
+
+    Return the total number of records loaded.
     """
+
+    total_records_processed = 0
 
     for table_name in SOURCE_TABLES:
 
@@ -254,7 +378,7 @@ def run_full_load():
 
         if table_name == "order_items":
 
-            extract_and_load_order_items()
+            records_loaded = extract_and_load_order_items()
 
         else:
 
@@ -262,15 +386,24 @@ def run_full_load():
 
             load_table(dataframe, table_name)
 
+            records_loaded = len(dataframe)
+
+        total_records_processed += records_loaded
+
         logging.info(
             "Successfully completed %s",
             table_name
         )
 
+    return total_records_processed
+
 
 # --------------------------------------------------
-# 14. MAIN EXECUTION
+# 17. MAIN EXECUTION
 # --------------------------------------------------
+
+run_id = None
+records_processed = 0
 
 try:
 
@@ -300,19 +433,45 @@ try:
 
     logging.info("Both database connections are working.")
 
-    # Run the full extraction and loading process
-    run_full_load()
+    # Create pipeline monitoring record
+    run_id = start_pipeline_run()
+
+
+    # Execute full extraction and loading
+    records_processed = run_full_load()
+
+    # Mark pipeline execution as successful
+    finish_pipeline_run(run_id, records_processed)
 
     logging.info(
-        "FULL EXTRACTION AND LOADING PROCESS COMPLETED."
+        "FULL EXTRACTION AND LOADING PROCESS COMPLETED. "
+        "Total records processed: %s",
+        records_processed
     )
 
 
-except Exception:
+except Exception as error:
 
     logging.exception(
         "Extraction and loading process failed."
     )
+
+    # Record the failure if a monitoring record was created
+    if run_id is not None:
+
+        try:
+
+            fail_pipeline_run(
+                run_id,
+                records_processed,
+                error
+            )
+
+        except Exception:
+
+            logging.exception(
+                "Could not update the pipeline failure record."
+            )
 
     raise
 
