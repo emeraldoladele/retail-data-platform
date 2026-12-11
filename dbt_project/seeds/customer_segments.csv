@@ -1,0 +1,4 @@
+segment_id,segment_name,min_lifetime_value,max_lifetime_value
+1,Bronze,0,49999.99
+2,Silver,50000,149999.99
+3,Gold,150000,999999999

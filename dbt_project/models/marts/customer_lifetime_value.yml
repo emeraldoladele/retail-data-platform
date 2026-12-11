@@ -1,0 +1,37 @@
+version: 2
+
+models:
+  - name: customer_lifetime_value
+    description: >
+      Customer-level lifetime value calculated from successful payment
+      records and classified using the customer_segments seed.
+
+    columns:
+      - name: customer_key
+        description: Unique warehouse identifier for each customer.
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_key
+
+      - name: customer_id
+        description: Original customer identifier from the source database.
+        data_tests:
+          - unique
+          - not_null
+
+      - name: lifetime_value
+        description: Total value of successful payments made by the customer.
+        data_tests:
+          - not_null
+
+      - name: customer_segment
+        description: Customer classification based on lifetime value.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Bronze', 'Silver', 'Gold']
