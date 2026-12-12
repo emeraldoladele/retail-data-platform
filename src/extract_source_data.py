@@ -23,9 +23,18 @@ load_dotenv()
 # 2. CONFIGURE LOGGING
 # --------------------------------------------------
 
+os.makedirs("logs", exist_ok=True)
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=[
+        logging.FileHandler(
+            os.path.join("logs", "etl_pipeline.log"),
+            encoding="utf-8"
+        ),
+        logging.StreamHandler()
+    ]
 )
 # --------------------------------------------------
 # RETRY DECORATOR FOR DATABASE OPERATIONS
