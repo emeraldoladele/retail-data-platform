@@ -271,3 +271,38 @@ The findings will inform the staging transformations, data quality tests and ana
 
 No changes have been made to the source database. All identified issues are to be handled within the data warehouse pipeline.
 
+## 9. Implemented Data Quality Handling
+
+The findings from the source-data assessment informed the staging transformations and analytical models developed for the data warehouse. The following table summarises how the identified issues are handled by the implemented pipeline.
+
+| Data Quality Issue | Implemented Handling |
+|---|---|
+| Inconsistent order status values | The `stg_orders` model converts status values to lowercase and maps both `complete` and `completed` to `completed`. |
+| Missing customer email and phone values | The `stg_customers` model preserves missing values without introducing artificial contact information or excluding the affected customer records. |
+| Missing postal codes | The `stg_addresses` model preserves missing `postal_code` values without introducing artificial postal codes or excluding the affected address records. |
+| Missing payment transaction references | The `stg_payments` model preserves missing transaction references. |
+| Missing payment dates | The `stg_payments` model preserves the original missing `paid_at` values. In `fact_payments`, `created_at` is used as a fallback when deriving the payment date key. |
+| Missing product cost prices | The `stg_products` model preserves missing `cost_price` values. These records remain available for analysis, but profit and margin calculations must account for missing costs. |
+| Negative order-item quantities | The `stg_order_items` model and `fact_order_items` model retain the original negative quantities. Their corresponding gross, discount and net amounts are calculated using the original quantities. |
+| Negative order total | The `fact_orders` model retains the original recorded `total_amount` without filtering or changing its value. |
+| Order total reconciliation differences | Recorded order totals are retained in `fact_orders`, while order-item amounts are calculated separately in `fact_order_items`. This allows the two measures to be compared without assuming that the differences have been resolved. |
+| Multiple payment attempts | Payment attempts are maintained separately in `fact_payments`, preserving individual payment records and statuses for appropriate financial analysis. |
+
+### 9.1 Data Preservation and Investigation
+
+The pipeline preserves the identified source-data anomalies rather than silently deleting records or changing questionable values.
+
+This approach supports traceability and allows analysts to distinguish between source-data problems and transformation rules.
+
+Some issues require further business investigation, particularly:
+
+- The five negative order-item quantities, whose business meaning has not been established.
+- The negative total recorded for order 300.
+- The recurring NGN 1,500 differences between recorded order totals and calculated order-item totals.
+- Missing product cost prices, which limit the reliability of profit and margin calculations.
+
+These issues are documented for transparency and should be considered when interpreting analytical results.
+
+The implemented transformations address selected standardisation and data-preservation requirements. They do not imply that every source-data anomaly has been resolved.
+
+
