@@ -73,6 +73,42 @@ The pipeline also uses chunked extraction for the order_items table, retry handl
 
 A successful execution should display a successful pipeline status without an error message.
 
+### 4.1 Demonstrating Pipeline Failure and Recovery
+
+The pipeline records both successful and failed executions in the `monitoring.pipeline_runs` table. This provides an audit trail of pipeline activity and makes it possible to investigate failures.
+
+The execution history contains two examples of failure and recovery:
+
+**Example 1: Intentional failure test**
+
+- Run ID 2: The pipeline recorded a failed execution with the error message `Intentional failure test`.
+- Run ID 3: The subsequent execution completed successfully, processing 7,565 records.
+
+**Example 2: Actual data-handling failure**
+
+- Run ID 4: The pipeline failed because a missing payment timestamp was passed to PostgreSQL as `NaT`, which could not be converted to a timestamp.
+- Run ID 5: The subsequent execution completed successfully, processing 1,666 records.
+
+To demonstrate these events, execute the following query in pgAdmin:
+
+```sql
+SELECT
+    run_id,
+    pipeline_name,
+    start_time,
+    end_time,
+    status,
+    records_processed,
+    error_message
+FROM monitoring.pipeline_runs
+WHERE run_id IN (2, 3, 4, 5)
+ORDER BY run_id;
+```
+
+Explain that the monitoring table preserves the execution history, including the error messages from failed runs and the results of subsequent successful executions.
+
+This demonstrates the pipeline's ability to record failures and recover through subsequent executions.
+
 ## 5. Verifying the ETL Results
 
 After the ETL pipeline completes, open pgAdmin and connect to the `retail_dw` database.
@@ -238,6 +274,7 @@ Before presenting the project, confirm the following:
 - [ ] The ETL pipeline executes successfully.
 - [ ] Staging tables contain the expected data.
 - [ ] ETL monitoring records and watermarks are available.
+- [ ] Failed ETL executions and subsequent successful recovery are demonstrated.
 - [ ] `dbt debug` completes successfully.
 - [ ] `dbt seed` completes successfully.
 - [ ] `dbt run` completes successfully.
