@@ -87,6 +87,8 @@ retail-data-platform/
 |   |-- warehouse_relationships.md
 |   |-- warehouse_table_definitions.md
 |   |-- dbt_lineage_graph.png
+|   |-- warehouse_erd.md
+|   |-- demo_runbook.md
 |
 |-- sql/
 |   |-- analysis_queries.sql
@@ -133,6 +135,14 @@ The source database is treated as read-only. All extracted data is loaded into t
 ## ETL Pipeline
 
 The ETL pipeline is implemented in Python and is responsible for extracting data from the source PostgreSQL database and loading it into the warehouse.
+
+### ETL Tool Selection
+
+Python was selected as the ETL implementation option instead of Airbyte because it provides direct control over the extraction and loading logic required for this project.
+
+The implementation allows custom management of incremental extraction watermarks, lookback windows, chunked processing of order_items, primary-key-based upserts, and database-operation retries.
+
+Python also provides flexibility in handling missing values and recording detailed pipeline execution information. These capabilities made it suitable for implementing and demonstrating the specific ETL requirements of this capstone project.
 
 The pipeline includes the following capabilities:
 
