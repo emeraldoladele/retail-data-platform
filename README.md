@@ -172,6 +172,72 @@ The analytics schema follows a dimensional modelling approach using fact and dim
 
 Further details are provided in the warehouse design, relationship, and table definition documents in the `docs/` directory.
 
+### Warehouse Entity Relationship Diagram
+
+The following diagram illustrates the relationships between the three fact tables and three dimension tables in the analytics schema.
+
+For the complete diagram and design notes, see [Warehouse ERD](docs/warehouse_erd.md).
+
+```mermaid
+erDiagram
+    dim_customer ||--o{ fact_orders : "customer_key"
+    dim_customer ||--o{ fact_order_items : "customer_key"
+    dim_customer ||--o{ fact_payments : "customer_key"
+
+    dim_product ||--o{ fact_order_items : "product_key"
+
+    dim_date ||--o{ fact_orders : "order_date_key"
+    dim_date ||--o{ fact_order_items : "order_date_key"
+
+    dim_customer {
+        BIGINT customer_key PK
+        INTEGER customer_id
+        VARCHAR first_name
+        VARCHAR last_name
+    }
+
+    dim_product {
+        BIGINT product_key PK
+        INTEGER product_id
+        VARCHAR product_name
+        INTEGER category_id
+    }
+
+    dim_date {
+        INTEGER date_key PK
+        DATE full_date
+        INTEGER month
+        INTEGER quarter
+        INTEGER year
+    }
+
+    fact_orders {
+        BIGINT order_key PK
+        INTEGER order_id
+        BIGINT customer_key FK
+        INTEGER order_date_key FK
+        NUMERIC total_amount
+    }
+
+    fact_order_items {
+        BIGINT order_item_key PK
+        INTEGER order_item_id
+        BIGINT customer_key FK
+        BIGINT product_key FK
+        INTEGER order_date_key FK
+        NUMERIC net_amount
+    }
+
+    fact_payments {
+        BIGINT payment_key PK
+        INTEGER payment_id
+        BIGINT customer_key FK
+        INTEGER payment_date_key
+        NUMERIC amount
+        VARCHAR payment_status
+    }
+```
+
 ## dbt Transformations
 
 dbt is used to transform data in the staging layer into analytical models.
